@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleDeviceTool } from '../tools/devices.js';
-import { runWithCredentials } from '../client.js';
 import { jsonResponse, textOf } from './test-helpers.js';
 
 describe('handleDeviceTool', () => {
@@ -21,9 +20,7 @@ describe('handleDeviceTool', () => {
       jsonResponse({ data: [{ hostId: 'h1', devices: [{ id: 'd1', mac: 'aa:bb:cc:dd:ee:ff' }] }] })
     );
 
-    const result = await runWithCredentials(creds, () =>
-      handleDeviceTool('unifi_list_devices', { hostIds: ['h1', 'h2'] })
-    );
+    const result = await handleDeviceTool('unifi_list_devices', { hostIds: ['h1', 'h2'] }, creds);
 
     expect(result.isError).toBeUndefined();
     const url = new URL(fetchMock.mock.calls[0][0] as string);
@@ -35,14 +32,14 @@ describe('handleDeviceTool', () => {
   it('omits hostIds[] entirely when no hostIds filter is given', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ data: [] }));
 
-    await runWithCredentials(creds, () => handleDeviceTool('unifi_list_devices', {}));
+    await handleDeviceTool('unifi_list_devices', {}, creds);
 
     const url = new URL(fetchMock.mock.calls[0][0] as string);
     expect(url.searchParams.has('hostIds[]')).toBe(false);
   });
 
   it('returns a credential error without calling fetch when no key is configured', async () => {
-    const result = await handleDeviceTool('unifi_list_devices', {});
+    const result = await handleDeviceTool('unifi_list_devices', {}, null);
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/UNIFI_API_KEY/);

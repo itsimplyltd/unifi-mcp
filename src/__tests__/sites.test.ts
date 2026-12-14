@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleSiteTool } from '../tools/sites.js';
-import { runWithCredentials } from '../client.js';
 import { jsonResponse, textOf } from './test-helpers.js';
 
 describe('handleSiteTool', () => {
@@ -21,7 +20,7 @@ describe('handleSiteTool', () => {
       jsonResponse({ data: [{ siteId: 's1', hostId: 'h1', meta: { name: 'HQ' } }], httpStatusCode: 200 })
     );
 
-    const result = await runWithCredentials(creds, () => handleSiteTool('unifi_list_sites', {}));
+    const result = await handleSiteTool('unifi_list_sites', {}, creds);
 
     expect(result.isError).toBeUndefined();
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -34,9 +33,7 @@ describe('handleSiteTool', () => {
   it('forwards pageSize and nextToken as query params', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ data: [] }));
 
-    await runWithCredentials(creds, () =>
-      handleSiteTool('unifi_list_sites', { pageSize: 50, nextToken: 'tok-1' })
-    );
+    await handleSiteTool('unifi_list_sites', { pageSize: 50, nextToken: 'tok-1' }, creds);
 
     const url = new URL(fetchMock.mock.calls[0][0] as string);
     expect(url.searchParams.get('pageSize')).toBe('50');
@@ -46,7 +43,7 @@ describe('handleSiteTool', () => {
   it('surfaces a 401 as a readable auth error rather than throwing', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ message: 'unauthorized' }, 401));
 
-    const result = await runWithCredentials(creds, () => handleSiteTool('unifi_list_sites', {}));
+    const result = await handleSiteTool('unifi_list_sites', {}, creds);
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/rejected the API key/i);
@@ -55,14 +52,14 @@ describe('handleSiteTool', () => {
   it('surfaces a 429 as a readable rate-limit error', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ message: 'too many requests' }, 429));
 
-    const result = await runWithCredentials(creds, () => handleSiteTool('unifi_list_sites', {}));
+    const result = await handleSiteTool('unifi_list_sites', {}, creds);
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/rate-limited/i);
   });
 
   it('returns a credential error without calling fetch when no key is configured', async () => {
-    const result = await handleSiteTool('unifi_list_sites', {});
+    const result = await handleSiteTool('unifi_list_sites', {}, null);
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/UNIFI_API_KEY/);

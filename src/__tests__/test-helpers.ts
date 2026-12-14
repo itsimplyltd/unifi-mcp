@@ -13,3 +13,12 @@ export function textOf(result: CallToolResult): string {
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
+
+/** Removes the untrusted-data wrapper from a tool result's text, returning the payload. */
+export function stripWrapper(text: string): string {
+  const open = /^<unifi-data[^>\n]*>\n/.exec(text);
+  if (!open) throw new Error(`Result text is not wrapped: ${text.slice(0, 60)}`);
+  const end = text.indexOf('\n</unifi-data>');
+  if (end === -1) throw new Error('Result text has no closing data tag');
+  return text.slice(open[0].length, end);
+}

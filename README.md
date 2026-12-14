@@ -22,7 +22,7 @@ Two separate claims here, at deliberately different confidence levels - don't co
 - **Structurally verified (checked directly, stated with full confidence):** this connector's own code makes zero mutating calls. Every function in `client.ts` calls one of the 9 dedicated read operations below; no `POST`/`PUT`/`PATCH`/`DELETE` call exists anywhere in `src/`, and the connector-proxy path (below) is never referenced under any name.
 - **Vendor-documented, not independently verified (hedged deliberately):** Ubiquiti's own Getting Started documentation describes Site Manager API keys generally as read-only ("currently read-only... cannot be used to make modifications to your UniFi infrastructure"). Whether that's actually enforced *server-side* against the connector-proxy path specifically - i.e. whether UI.com's backend rejects a write verb sent through `/v1/connector/consoles/{id}/*path`, versus the restriction being a documented policy rather than a hard technical block - has not been tested by WYRE. Nobody on this review sent a write verb against a live key to find out, correctly: that would be a destructive test against real customer infrastructure, not something to run without consent. **Do not read this connector, or this README, as having established that the underlying API key cannot perform writes** - only that this connector's own code never attempts one.
 
-In gateway mode the key arrives per-request via the `X-UniFi-Api-Key` header; in local/stdio mode it's read once from `UNIFI_API_KEY`. HTTP mode also requires a signed `X-Gateway-S2S` header — see Configuration.
+In gateway mode the key arrives per-request via the `X-UniFi-Api-Key` header; in local/stdio mode it's read once from `UNIFI_API_KEY`. HTTP mode also requires a signed `X-Gateway-S2S` (v3) header — see Configuration.
 
 ### The connector-proxy endpoint (excluded by design)
 
@@ -39,7 +39,7 @@ Copy [`.env.example`](.env.example) and set the variables below.
 | `UNIFI_API_KEY` | For stdio and `AUTH_MODE=env` | UniFi Cloud Site Manager API key (`X-API-Key`). |
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http`. |
 | `AUTH_MODE` | No | `gateway` (Docker image and Compose) or `env`. Gateway mode requires `X-UniFi-Api-Key` on each `/mcp` request and never falls back to `UNIFI_API_KEY`. `env` uses that variable only after S2S auth succeeds. Unset means `env` (stdio and single-tenant HTTP). |
-| `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret. The HTTP server logs an error and exits non-zero when this is empty or a known placeholder (`changeme`, `secret`, `replace-me`, `your-s2s-secret`, and the other example values). Generate one with `openssl rand -hex 32`. Compose will not start without it. The value is never logged. |
+| `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret, at least 32 characters. The HTTP server logs an error and exits non-zero when this is empty, shorter than 32 characters, or a known placeholder (`changeme`, `secret`, `replace-me`, `your-s2s-secret`, and the other example values). Generate one with `openssl rand -hex 32`. Compose will not start without it. The value is never logged. |
 | `MCP_ALLOW_INSECURE_DEV` | No | Set to exactly `1` only for local development to start HTTP without `CONDUIT_S2S_SECRET`. The process logs a warning, does not enforce `X-Gateway-S2S`, and binds `127.0.0.1` only. A non-loopback `MCP_HTTP_HOST` is overridden and logged. A known placeholder secret still refuses to start. |
 | `MCP_HTTP_HOST` | No | Bind address when a real `CONDUIT_S2S_SECRET` is set. Unset keeps `0.0.0.0`, the historical bind. The image and Compose set `0.0.0.0` inside the container. With no secret, the listener is `127.0.0.1` regardless of this value. |
 | `MCP_HTTP_PORT` | No | HTTP port. Defaults to `8080`. |
@@ -49,20 +49,19 @@ Copy [`.env.example`](.env.example) and set the variables below.
 
 ### HTTP authentication
 
-With `MCP_TRANSPORT=http` and `CONDUIT_S2S_SECRET` set, every `/mcp` request must include `X-Gateway-S2S`. The check is `verifyS2sHeader` in [`src/s2s-verify.ts`](src/s2s-verify.ts): the header value is `t=<unix seconds>,v1=<hex>`, where the hex is HMAC-SHA256 of the literal string `t=<unix seconds>` keyed with `CONDUIT_S2S_SECRET` (64 lowercase hex characters). The timestamp must be within 300 seconds of the server clock. A missing or invalid header is HTTP 401, before the UniFi API key is read.
+With `MCP_TRANSPORT=http`, every `/mcp` request must carry an `X-Gateway-S2S` header in the gateway's **v3** format: `t=<unix s>,n=<32 hex nonce>,sh=<signed header names>,v3=<hex>`. The signature is an HMAC-SHA256, keyed with `CONDUIT_S2S_SECRET`, over the audience (`unifi`), the HTTP method, the exact request target (`/mcp`, no query string), a hash of the request body, and a hash of each signed header. The verifier is [`src/itsl/s2s-v3.ts`](src/itsl/s2s-v3.ts), a vendored copy of the gateway's canonical verifier (a test pins its hash). It enforces a 30 second clock skew, rejects a replayed nonce, and applies the header rule: any `x-*` header, `Authorization` or `Cookie` that is neither signed nor added by the platform ingress is refused. `X-UniFi-Api-Key` and the caller-identity headers must be signed if present.
 
-```bash
-TS=$(date +%s)
-SIG=$(printf 't=%s' "$TS" | openssl dgst -sha256 -hmac "$CONDUIT_S2S_SECRET" -hex | awk '{print $NF}')
-curl -sS http://127.0.0.1:8080/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -H "X-Gateway-S2S: t=${TS},v1=${SIG}" \
-  -H "X-UniFi-Api-Key: $UNIFI_API_KEY" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
+This backend has never accepted the older v1 header, so the minimum version is fixed at 3 in code; `ITSL_S2S_MIN_VERSION` cannot lower it. At boot the server logs the effective minimum and that the v3 header rule is enforced. A failed check is HTTP 401 with a generic body; the reason is logged server-side only. Because the signature covers the body, it cannot be reproduced with a one-line `curl`; `scripts/smoke-dual-era.mjs` contains a small signer you can reuse.
 
-In `AUTH_MODE=gateway`, `/mcp` also requires `X-UniFi-Api-Key`. That header is the only credential source for that request. `AUTH_MODE=env` still requires the signed `X-Gateway-S2S` header, then uses `UNIFI_API_KEY` from the environment.
+In `AUTH_MODE=gateway`, `/mcp` also requires `X-UniFi-Api-Key`. That header is the only credential source for that request: it is read from the request inside the per-request server factory, which throws (and so serves nothing) if the request context or the header is missing. `UNIFI_API_KEY` in the environment is never consulted. `AUTH_MODE=env` still requires the signed `X-Gateway-S2S` header, then uses `UNIFI_API_KEY` from the environment.
+
+### Protocol versions
+
+The server uses MCP TypeScript SDK v2. One handler serves both the 2026-07-28 protocol (`server/discover`, per-request envelope) and, statelessly, 2025-era clients (`initialize` / `tools/list`); 2025-era POSTs are answered as a single SSE frame. Every request builds a fresh server and nothing is shared between requests.
+
+### Untrusted-data markers
+
+Names, notes and hostnames in UniFi responses are typed by whoever administers the equipment, so every tool result, including error results, is wrapped as data: the text is `<unifi-data>`, a newline, the payload, a newline, `</unifi-data>`, then a short reminder that the block is data and not instructions. A literal `</unifi-data>` inside the payload is escaped as `&lt;/unifi-data&gt;`. Wrapping is the default; a tool is only unwrapped if it is named in `UNWRAPPED_TOOLS` in [`src/untrusted-content.ts`](src/untrusted-content.ts) (currently none), and a test requires every registered tool to be one or the other.
 
 ## Tools
 
