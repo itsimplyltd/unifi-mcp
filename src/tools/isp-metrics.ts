@@ -1,5 +1,6 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { getCredentials, getIspMetrics, queryIspMetrics } from '../client.js';
+import type { Tool } from '@modelcontextprotocol/server';
+import { getIspMetrics, queryIspMetrics } from '../client.js';
+import type { UniFiCredentials } from '../types.js';
 import type { CallToolResult } from './types.js';
 import { errorResult, requireCredentials, textResult } from './shared.js';
 
@@ -58,8 +59,7 @@ export function isIspMetricsTool(name: string): boolean {
   return TOOL_NAMES.has(name);
 }
 
-export async function handleIspMetricsTool(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-  const creds = getCredentials();
+export async function handleIspMetricsTool(name: string, args: Record<string, unknown>, creds: UniFiCredentials | null): Promise<CallToolResult> {
   const missing = requireCredentials(creds);
   if (missing) return missing;
 

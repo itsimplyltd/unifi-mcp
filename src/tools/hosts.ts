@@ -1,5 +1,6 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { getCredentials, getHost, listHosts } from '../client.js';
+import type { Tool } from '@modelcontextprotocol/server';
+import { getHost, listHosts } from '../client.js';
+import type { UniFiCredentials } from '../types.js';
 import type { CallToolResult } from './types.js';
 import { PAGE_PARAMS_PROPERTIES, errorResult, requireCredentials, textResult } from './shared.js';
 
@@ -31,8 +32,7 @@ export function isHostTool(name: string): boolean {
   return TOOL_NAMES.has(name);
 }
 
-export async function handleHostTool(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-  const creds = getCredentials();
+export async function handleHostTool(name: string, args: Record<string, unknown>, creds: UniFiCredentials | null): Promise<CallToolResult> {
   const missing = requireCredentials(creds);
   if (missing) return missing;
 

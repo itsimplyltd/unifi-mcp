@@ -1,5 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { logger } from './utils/logger.js';
 import { UniFiApiError, UniFiAuthError, UniFiRateLimitError } from './types.js';
 import type {
   GetIspMetricsParams,
@@ -21,26 +19,6 @@ import type {
 } from './types.js';
 
 export const BASE_URL = 'https://api.ui.com';
-
-// Request-scoped credential store. In gateway mode the HTTP layer runs each
-// request inside runWithCredentials({apiKey}); getCredentials() reads from
-// it. Falls back to process.env for stdio/single-tenant mode.
-const credStore = new AsyncLocalStorage<UniFiCredentials>();
-
-export function runWithCredentials<T>(creds: UniFiCredentials, fn: () => T): T {
-  return credStore.run(creds, fn);
-}
-
-export function getCredentials(): UniFiCredentials | null {
-  const scoped = credStore.getStore();
-  if (scoped?.apiKey) return scoped;
-  const apiKey = process.env.UNIFI_API_KEY;
-  if (!apiKey) {
-    logger.warn('Missing credentials', { hasApiKey: !!apiKey });
-    return null;
-  }
-  return { apiKey };
-}
 
 function buildQuery(params: Record<string, unknown> = {}): URLSearchParams {
   const qs = new URLSearchParams();

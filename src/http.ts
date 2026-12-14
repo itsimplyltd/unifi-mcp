@@ -1,9 +1,16 @@
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createServer } from './server.js';
-import { runWithCredentials } from './client.js';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import { API_KEY_HEADER, requestFactory } from './server.js';
 import { logger } from './utils/logger.js';
-import { verifyS2sHeader, S2S_HEADER } from './s2s-verify.js';
+import {
+  NonceCache,
+  ReportRateLimiter,
+  assertRequireSignedHeaders,
+  effectiveMinVersion,
+  handleGatewayRequest,
+  type GatewayOptions,
+} from './itsl/s2s-v3.js';
 
 /**
  * HTTP transport fails closed (CWE-306).
@@ -38,6 +45,29 @@ const KNOWN_PLACEHOLDER_SECRETS = new Set([
 ]);
 
 const LOOPBACK_HOST = '127.0.0.1';
+const MIN_S2S_SECRET_LENGTH = 32;
+
+// Audience the gateway binds into every signature for this backend.
+export const S2S_AUDIENCE = 'unifi';
+// This backend has never been deployed, so it never accepted the older v1/v2
+// headers: the floor is fixed at 3 in code and ITSL_S2S_MIN_VERSION cannot lower it.
+const S2S_FLOOR = 3;
+
+// Every header this backend trusts for credentials or caller identity. If one
+// is present on a request it must be covered by the signature. The gateway sets
+// x-unifi-api-key; the x-mcp-* identity headers are not read here, but listing
+// them means an unsigned copy is refused instead of silently passed along.
+export const REQUIRE_SIGNED_HEADERS = [
+  'x-unifi-api-key',
+  'x-mcp-user-upn',
+  'x-mcp-user-extension',
+  'x-mcp-tier',
+  'x-mcp-profile',
+];
+
+const SHORT_S2S_SECRET_ERROR =
+  'Refusing to start HTTP transport: CONDUIT_S2S_SECRET is shorter than 32 characters. ' +
+  'Generate a secret with `openssl rand -hex 32`.';
 
 const MISSING_S2S_SECRET_ERROR =
   'Refusing to start HTTP transport: CONDUIT_S2S_SECRET is empty. ' +
@@ -83,7 +113,10 @@ function resolveS2sSecret(env: NodeJS.ProcessEnv = process.env): string {
   if (raw && KNOWN_PLACEHOLDER_SECRETS.has(raw.toLowerCase())) {
     refuseStart(PLACEHOLDER_S2S_SECRET_ERROR);
   }
-  if (raw) return raw;
+  if (raw) {
+    if (raw.length < MIN_S2S_SECRET_LENGTH) refuseStart(SHORT_S2S_SECRET_ERROR);
+    return raw;
+  }
   if (env.MCP_ALLOW_INSECURE_DEV === '1') return '';
   refuseStart(MISSING_S2S_SECRET_ERROR);
 }
@@ -106,7 +139,17 @@ function resolveBindHost(s2sSecret: string, env: NodeJS.ProcessEnv = process.env
   return LOOPBACK_HOST;
 }
 
+const INSECURE_DEV_REFUSED_ERROR =
+  'Refusing to start HTTP transport: MCP_ALLOW_INSECURE_DEV is set while AUTH_MODE=gateway or NODE_ENV=production. ' +
+  'It disables S2S verification and is for local development only. Unset it and set CONDUIT_S2S_SECRET.';
+
 export async function startHttpTransport(): Promise<Server> {
+  if (
+    (process.env.MCP_ALLOW_INSECURE_DEV ?? '').trim() !== '' &&
+    (process.env.AUTH_MODE === 'gateway' || process.env.NODE_ENV === 'production')
+  ) {
+    refuseStart(INSECURE_DEV_REFUSED_ERROR);
+  }
   const s2sSecret = resolveS2sSecret();
   const port = parseInt(process.env.MCP_HTTP_PORT || '8080', 10);
   const host = resolveBindHost(s2sSecret);
@@ -117,7 +160,41 @@ export async function startHttpTransport(): Promise<Server> {
   }
   const isGatewayMode = process.env.AUTH_MODE === 'gateway';
 
-  const httpServer = createHttpServer(async (req, res) => {
+  assertRequireSignedHeaders(REQUIRE_SIGNED_HEADERS);
+
+  // One nonce cache and one set of limiters for the life of the process.
+  const nonceCache = new NonceCache();
+  const reportLimiter = new ReportRateLimiter();
+  const failureLimiter = new ReportRateLimiter();
+  const effective = effectiveMinVersion(S2S_FLOOR, Number(process.env.ITSL_S2S_MIN_VERSION ?? String(S2S_FLOOR)));
+  if (!insecureDev) {
+    logger.info(
+      `S2S gateway auth: effective minimum version ${effective}, v3 header rule ${
+        effective === 3 ? 'enforced' : 'in report mode'
+      }`,
+    );
+  }
+
+  // One dual-era handler for the process. 2026-07-28 traffic (server/discover
+  // and the per-request envelope) is served natively; 2025-era clients are
+  // served per request by the stateless legacy fallback. The factory runs once
+  // per request, so no server instance outlives its request, and in gateway
+  // mode it reads the API key from ctx.requestInfo.headers every time.
+  const mcpHandler = createMcpHandler(requestFactory(isGatewayMode ? 'gateway' : 'env'), {
+    legacy: 'stateless',
+    onerror: (error) => logger.error('MCP handler error', { error: error.message }),
+  });
+  const nodeMcpHandler = toNodeHandler(mcpHandler, {
+    onerror: (error) => logger.error('MCP node adapter error', { error: error.message }),
+  });
+
+  const gatewayLogger = {
+    warn: (msg: string, meta?: Record<string, unknown>) => logger.warn(msg, meta),
+    error: (msg: string, meta?: Record<string, unknown>) => logger.error(msg, meta),
+    debug: (msg: string, meta?: Record<string, unknown>) => logger.debug(msg, meta),
+  };
+
+  const httpServer = createHttpServer((req, res) => {
     // Only the path is used, so parse against a fixed base rather than the
     // client-supplied Host header. A target that still cannot be parsed (e.g. "//")
     // must answer 400, never throw out of the listener.
@@ -148,69 +225,54 @@ export async function startHttpTransport(): Promise<Server> {
       return;
     }
 
-    if (url.pathname !== '/mcp') {
+    // Exactly /mcp: S2S v3 binds the raw request target, so a query string or
+    // trailing slash is a 404 before any authentication work.
+    if (req.url !== '/mcp') {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found', endpoints: ['/mcp', '/health', '/healthz'] }));
       return;
     }
 
+    // A configured secret is always enforced, before any credential extraction.
     // Empty s2sSecret is only reachable when MCP_ALLOW_INSECURE_DEV=1; startup
-    // refuses otherwise. A configured secret is always enforced, before any
-    // credential extraction.
-    if (s2sSecret && !verifyS2sHeader(headerValue(req.headers[S2S_HEADER]), s2sSecret)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          error:
-            'Missing or invalid X-Gateway-S2S header: this endpoint only accepts requests signed by the gateway.',
-        }),
-      );
-      return;
-    }
-
-    const handle = async () => {
-      // SECURITY-CRITICAL invariant: this transport MUST stay stateless
-      // (sessionIdGenerator: undefined + enableJsonResponse: true).
-      // Per-request tenant credentials are carried in an AsyncLocalStorage
-      // context opened by runWithCredentials() below. A stateless
-      // request->single-response flow keeps the tool call inside that
-      // context - switching to a stateful/SSE transport would let a
-      // long-lived connection serve later messages under a stale/foreign
-      // credential context.
-      const server = createServer();
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      });
-      res.on('close', () => {
-        transport.close();
-        server.close();
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res);
+    // refuses otherwise, and handleGatewayRequest refuses without the flag.
+    const opts: GatewayOptions = {
+      secret: s2sSecret || undefined,
+      aud: S2S_AUDIENCE,
+      floor: S2S_FLOOR,
+      minVersion: Number(process.env.ITSL_S2S_MIN_VERSION ?? String(S2S_FLOOR)),
+      requireSignedHeaders: REQUIRE_SIGNED_HEADERS,
+      allowUnauthenticated: insecureDev,
+      logger: gatewayLogger,
+      nonceCache,
+      reportLimiter,
+      failureLimiter,
     };
 
-    // Gateway mode: the API key must arrive on every request via
-    // X-UniFi-Api-Key. Reject explicitly if it is missing rather than
-    // falling through — falling through would resolve UNIFI_API_KEY from
-    // the process environment, which is not request-scoped.
-    if (isGatewayMode) {
-      const apiKey = headerValue(req.headers['x-unifi-api-key']);
-      if (!apiKey) {
+    void handleGatewayRequest(req, res, opts, ({ parsedBody }) => {
+      // Gateway mode: the key must arrive on every request. Reject explicitly
+      // rather than falling through (the factory also refuses to build a
+      // server without it; this just gives a clean 401).
+      if (isGatewayMode && !headerValue(req.headers[API_KEY_HEADER])) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            error: 'Missing credentials. Gateway must inject X-UniFi-Api-Key header.',
-          }),
-        );
+        res.end(JSON.stringify({ error: 'Missing credentials. Gateway must inject X-UniFi-Api-Key header.' }));
         return;
       }
+      // The body was consumed to verify the signature, so hand the parsed JSON
+      // over rather than letting the adapter read the stream again. Cast: the
+      // adapter's duck-typed request declares `method?: string`.
+      return nodeMcpHandler(req as unknown as Parameters<typeof nodeMcpHandler>[0], res, parsedBody).catch((err) => {
+        logger.error('MCP transport error', { error: err instanceof Error ? err.message : String(err) });
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null }));
+        }
+      });
+    });
+  });
 
-      await runWithCredentials({ apiKey }, handle);
-      return;
-    }
-
-    await handle();
+  httpServer.on('close', () => {
+    void mcpHandler.close();
   });
 
   await new Promise<void>((resolve, reject) => {

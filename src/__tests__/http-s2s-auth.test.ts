@@ -4,32 +4,20 @@
  * Startup requires a real CONDUIT_S2S_SECRET. Empty and known placeholders
  * refuse to listen. MCP_ALLOW_INSECURE_DEV=1 is the empty-secret bypass: it
  * binds 127.0.0.1 only, including when MCP_HTTP_HOST is a wider address.
- * /mcp rejects a missing or invalid X-Gateway-S2S header.
+ * /mcp rejects a missing, invalid, or v1-signed X-Gateway-S2S header (the floor is v3).
  * AUTH_MODE=gateway rejects requests that omit X-UniFi-Api-Key and must not
  * fall back to UNIFI_API_KEY in process.env.
  */
 
-import { createHmac } from 'node:crypto';
 import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const getCredentialsMock = vi.hoisted(() => vi.fn());
-
-vi.mock('../client.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../client.js')>();
-  return {
-    ...actual,
-    getCredentials: (...args: Parameters<typeof actual.getCredentials>) => {
-      getCredentialsMock(...args);
-      return actual.getCredentials(...args);
-    },
-  };
-});
-
 import { startHttpTransport } from '../http.js';
+import { stripWrapper } from './test-helpers.js';
+import { gatewayPostHeaders, parseRpcBody, signV1, signV3 } from './s2s-v3-signer.js';
 
-const S2S_SECRET = 's2s-do-not-log-7f3a';
+const S2S_SECRET = 'test-s2s-do-not-log-7f3a-0123456789abcdef';
 const ENV_API_KEY = 'env-api-key-must-not-be-used';
 const HEADER_API_KEY = 'header-api-key-do-not-log';
 
@@ -42,16 +30,12 @@ const ENV_KEYS = [
   'UNIFI_API_KEY',
   'LOG_LEVEL',
   'MCP_TRANSPORT',
+  'ITSL_S2S_MIN_VERSION',
+  'NODE_ENV',
 ] as const;
 
 const savedEnv = new Map<string, string | undefined>();
 const servers: Server[] = [];
-
-function mintS2sHeader(secret: string, unixSeconds = Math.floor(Date.now() / 1000)): string {
-  const message = `t=${unixSeconds}`;
-  const hex = createHmac('sha256', secret).update(message).digest('hex');
-  return `${message},v1=${hex}`;
-}
 
 function captureStderr(): { text: () => string; restore: () => void } {
   const lines: string[] = [];
@@ -173,7 +157,6 @@ beforeEach(() => {
   delete process.env.MCP_ALLOW_INSECURE_DEV;
   delete process.env.AUTH_MODE;
   delete process.env.UNIFI_API_KEY;
-  getCredentialsMock.mockReset();
 });
 
 afterEach(async () => {
@@ -215,6 +198,35 @@ describe('HTTP startup', () => {
       expect(exit).toHaveBeenCalledWith(1);
       expect(logs.text()).toContain('CONDUIT_S2S_SECRET is empty');
     } finally {
+      logs.restore();
+    }
+  });
+
+  it('refuses a secret shorter than 32 characters without echoing it', async () => {
+    process.env.CONDUIT_S2S_SECRET = 'short-but-not-a-placeholder';
+    const logs = captureStderr();
+    exitSpy();
+
+    try {
+      await expect(startHttpTransport()).rejects.toThrow('process.exit:1');
+      expect(logs.text()).toContain('shorter than 32 characters');
+      expect(logs.text()).not.toContain('short-but-not-a-placeholder');
+    } finally {
+      logs.restore();
+    }
+  });
+
+  it('logs that the v3 header rule is enforced at boot, with an effective minimum of 3', async () => {
+    process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
+    // An operator cannot lower the floor: 1 still means 3 for this backend.
+    process.env.ITSL_S2S_MIN_VERSION = '1';
+    const logs = captureStderr();
+    try {
+      await listen();
+      expect(logs.text()).toContain('effective minimum version 3');
+      expect(logs.text()).toContain('v3 header rule enforced');
+    } finally {
+      delete process.env.ITSL_S2S_MIN_VERSION;
       logs.restore();
     }
   });
@@ -282,6 +294,26 @@ describe('HTTP startup', () => {
       expect(text).not.toContain('SECURITY WARNING');
     } finally {
       logs.restore();
+    }
+  });
+
+  it.each([
+    ['AUTH_MODE=gateway', { AUTH_MODE: 'gateway' }],
+    ['NODE_ENV=production', { NODE_ENV: 'production' }],
+  ])('refuses MCP_ALLOW_INSECURE_DEV=1 when %s', async (_label, extra) => {
+    process.env.MCP_ALLOW_INSECURE_DEV = '1';
+    const prevNodeEnv = process.env.NODE_ENV;
+    Object.assign(process.env, extra);
+    const logs = captureStderr();
+    const exit = exitSpy();
+    try {
+      await expect(startHttpTransport()).rejects.toThrow('process.exit:1');
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(logs.text()).toContain('MCP_ALLOW_INSECURE_DEV is set while AUTH_MODE=gateway or NODE_ENV=production');
+    } finally {
+      logs.restore();
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
     }
   });
 
@@ -392,7 +424,7 @@ describe('HTTP /mcp authentication', () => {
         port: server.port,
         method: 'POST',
         path: '/mcp',
-        headers: mcpHeaders({ 'x-gateway-s2s': mintS2sHeader('wrong-secret') }),
+        headers: gatewayPostHeaders('wrong-secret-0123456789abcdef-0123456789abcdef', listSitesCall, { apiKey: HEADER_API_KEY }),
         body: listSitesCall,
       });
 
@@ -404,7 +436,6 @@ describe('HTTP /mcp authentication', () => {
       expect(invalid.body).not.toContain(S2S_SECRET);
       expect(missing.body).not.toContain(ENV_API_KEY);
       expect(logs.text()).not.toContain(S2S_SECRET);
-      expect(getCredentialsMock).not.toHaveBeenCalled();
     } finally {
       logs.restore();
     }
@@ -417,7 +448,7 @@ describe('HTTP /mcp authentication', () => {
       port: server.port,
       method: 'POST',
       path: '/mcp',
-      headers: mcpHeaders({ 'x-gateway-s2s': mintS2sHeader(S2S_SECRET) }),
+      headers: gatewayPostHeaders(S2S_SECRET, listSitesCall),
       body: listSitesCall,
     });
 
@@ -426,7 +457,6 @@ describe('HTTP /mcp authentication', () => {
     expect(response.body).toContain('X-UniFi-Api-Key');
     expect(response.body).not.toContain(ENV_API_KEY);
     expect(response.body).not.toContain(S2S_SECRET);
-    expect(getCredentialsMock).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -436,16 +466,12 @@ describe('HTTP /mcp authentication', () => {
       port: server.port,
       method: 'POST',
       path: '/mcp',
-      headers: mcpHeaders({
-        'x-gateway-s2s': mintS2sHeader(S2S_SECRET),
-        'x-unifi-api-key': '   ',
-      }),
+      headers: gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: '   ' }),
       body: listSitesCall,
     });
 
     expect(response.status).toBe(401);
     expect(response.body).toContain('Missing credentials');
-    expect(getCredentialsMock).not.toHaveBeenCalled();
   });
 
   it('accepts a valid S2S header plus the API key header and uses that key', async () => {
@@ -457,29 +483,132 @@ describe('HTTP /mcp authentication', () => {
         port: server.port,
         method: 'POST',
         path: '/mcp',
-        headers: mcpHeaders({
-          'x-gateway-s2s': mintS2sHeader(S2S_SECRET),
-          'x-unifi-api-key': HEADER_API_KEY,
-        }),
+        headers: gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY }),
         body: listSitesCall,
       });
 
       expect(response.status).toBe(200);
       expect(response.body).not.toContain(S2S_SECRET);
       expect(response.body).not.toContain(ENV_API_KEY);
-      const payload = JSON.parse(response.body) as {
+      const payload = parseRpcBody(response.body) as {
         result?: { content?: Array<{ text?: string }> };
       };
       const text = payload.result?.content?.[0]?.text ?? '';
-      expect(JSON.parse(text).data[0].siteId).toBe('s1');
+      expect(text.startsWith('<unifi-data>\n')).toBe(true);
+      expect(JSON.parse(stripWrapper(text)).data[0].siteId).toBe('s1');
       const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect((init.headers as Record<string, string>)['X-API-Key']).toBe(HEADER_API_KEY);
       expect(logs.text()).not.toContain(S2S_SECRET);
       expect(logs.text()).not.toContain(HEADER_API_KEY);
       expect(logs.text()).not.toContain(ENV_API_KEY);
-      expect(getCredentialsMock).toHaveBeenCalled();
     } finally {
       logs.restore();
+    }
+  });
+
+  it('refuses a v1-signed request (the floor is v3), including a 2026-07-28 tools/call', async () => {
+    const fetchMock = stubSitesFetch();
+    const server = await listen();
+    const base = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const v1 = await sendHttp({
+      port: server.port,
+      method: 'POST',
+      path: '/mcp',
+      headers: { ...base, 'x-unifi-api-key': HEADER_API_KEY, 'x-gateway-s2s': signV1(S2S_SECRET) },
+      body: listSitesCall,
+    });
+    const modernBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'unifi_list_sites',
+        arguments: {},
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    });
+    const v1Modern = await sendHttp({
+      port: server.port,
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        ...base,
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'x-unifi-api-key': HEADER_API_KEY,
+        'x-gateway-s2s': signV1(S2S_SECRET),
+      },
+      body: modernBody,
+    });
+    expect(v1.status).toBe(401);
+    expect(v1Modern.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a v3 signature that does not cover the API key header, a tampered body, a wrong audience, and a replay', async () => {
+    const fetchMock = stubSitesFetch();
+    const server = await listen();
+    const send = (headers: Record<string, string>, body = listSitesCall) =>
+      sendHttp({ port: server.port, method: 'POST', path: '/mcp', headers, body });
+
+    // The key is sent but not bound into the signature.
+    const unsignedKey = {
+      ...gatewayPostHeaders(S2S_SECRET, listSitesCall),
+      'x-unifi-api-key': HEADER_API_KEY,
+    };
+    expect((await send(unsignedKey)).status).toBe(401);
+
+    // Signed for one body, sent with another.
+    const tampered = gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY });
+    expect((await send(tampered, listSitesCall.replace('"id":1', '"id":2'))).status).toBe(401);
+
+    // Signed for a different backend.
+    const wrongAud = gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY, aud: 'other' });
+    expect((await send(wrongAud)).status).toBe(401);
+
+    // Signed with a different secret.
+    const wrongSecret = gatewayPostHeaders('another-secret-0123456789abcdef-0123456789', listSitesCall, {
+      apiKey: HEADER_API_KEY,
+    });
+    expect((await send(wrongSecret)).status).toBe(401);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const good = gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // The same signature twice: first accepted, then a replay.
+    expect((await send(good)).status).toBe(200);
+    expect((await send(good)).status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a request carrying an unsigned x-* header even when the signature is valid', async () => {
+    const fetchMock = stubSitesFetch();
+    const server = await listen();
+    const headers = {
+      ...gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY }),
+      'x-injected': 'surprise',
+    };
+    const response = await sendHttp({ port: server.port, method: 'POST', path: '/mcp', headers, body: listSitesCall });
+    expect(response.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 for /mcp with a query string or trailing slash (the signature binds the exact target)', async () => {
+    const server = await listen();
+    for (const path of ['/mcp?x=1', '/mcp/']) {
+      const response = await sendHttp({
+        port: server.port,
+        method: 'POST',
+        path,
+        headers: gatewayPostHeaders(S2S_SECRET, listSitesCall, { apiKey: HEADER_API_KEY }),
+        body: listSitesCall,
+      });
+      expect(response.status).toBe(404);
     }
   });
 
@@ -498,7 +627,6 @@ describe('HTTP /mcp authentication', () => {
       expect(response.body).not.toContain(S2S_SECRET);
       expect(response.body).not.toContain(ENV_API_KEY);
     }
-    expect(getCredentialsMock).not.toHaveBeenCalled();
   });
 });
 
@@ -515,7 +643,7 @@ describe('HTTP env mode', () => {
       port: server.port,
       method: 'POST',
       path: '/mcp',
-      headers: mcpHeaders({ 'x-gateway-s2s': mintS2sHeader(S2S_SECRET) }),
+      headers: gatewayPostHeaders(S2S_SECRET, listSitesCall),
       body: listSitesCall,
     });
 

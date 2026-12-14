@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleSdWanTool } from '../tools/sdwan.js';
-import { runWithCredentials } from '../client.js';
 import { jsonResponse, textOf } from './test-helpers.js';
 
 describe('handleSdWanTool', () => {
@@ -19,7 +18,7 @@ describe('handleSdWanTool', () => {
   it('unifi_list_sdwan_configs hits GET /v1/sd-wan-configs with no query params', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ data: [{ id: 'c1', name: 'Main', type: 'sdwan-hbsp' }] }));
 
-    const result = await runWithCredentials(creds, () => handleSdWanTool('unifi_list_sdwan_configs', {}));
+    const result = await handleSdWanTool('unifi_list_sdwan_configs', {}, creds);
 
     expect(result.isError).toBeUndefined();
     const url = new URL(fetchMock.mock.calls[0][0] as string);
@@ -32,9 +31,7 @@ describe('handleSdWanTool', () => {
       jsonResponse({ data: { id: 'c1', hubs: [{ id: 'hub1', routes: ['10.0.0.0/24'] }] } })
     );
 
-    const result = await runWithCredentials(creds, () =>
-      handleSdWanTool('unifi_get_sdwan_config', { id: 'c1' })
-    );
+    const result = await handleSdWanTool('unifi_get_sdwan_config', { id: 'c1' }, creds);
 
     expect(new URL(fetchMock.mock.calls[0][0] as string).pathname).toBe('/v1/sd-wan-configs/c1');
     expect(JSON.parse(textOf(result)).data.hubs[0].routes[0]).toBe('10.0.0.0/24');
@@ -43,7 +40,7 @@ describe('handleSdWanTool', () => {
   it('unifi_get_sdwan_config_status requests the /status subpath', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ data: { id: 'c1', generateStatus: 'OK' } }));
 
-    await runWithCredentials(creds, () => handleSdWanTool('unifi_get_sdwan_config_status', { id: 'c1' }));
+    await handleSdWanTool('unifi_get_sdwan_config_status', { id: 'c1' }, creds);
 
     expect(new URL(fetchMock.mock.calls[0][0] as string).pathname).toBe('/v1/sd-wan-configs/c1/status');
   });
