@@ -50,7 +50,7 @@ beforeAll(async () => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).startsWith('https://api.ui.com')) {
+      if (new URL(String(url)).origin === 'https://api.ui.com') {
         upstreamKeys.push((init?.headers as Record<string, string>)['X-API-Key']);
         return new Response(JSON.stringify({ data: [{ siteId: 'site-1', meta: { name: 'Example Site' } }] }), {
           status: 200,
