@@ -31,6 +31,7 @@ const ENV_KEYS = [
   'LOG_LEVEL',
   'MCP_TRANSPORT',
   'ITSL_S2S_MIN_VERSION',
+  'NODE_ENV',
 ] as const;
 
 const savedEnv = new Map<string, string | undefined>();
@@ -293,6 +294,26 @@ describe('HTTP startup', () => {
       expect(text).not.toContain('SECURITY WARNING');
     } finally {
       logs.restore();
+    }
+  });
+
+  it.each([
+    ['AUTH_MODE=gateway', { AUTH_MODE: 'gateway' }],
+    ['NODE_ENV=production', { NODE_ENV: 'production' }],
+  ])('refuses MCP_ALLOW_INSECURE_DEV=1 when %s', async (_label, extra) => {
+    process.env.MCP_ALLOW_INSECURE_DEV = '1';
+    const prevNodeEnv = process.env.NODE_ENV;
+    Object.assign(process.env, extra);
+    const logs = captureStderr();
+    const exit = exitSpy();
+    try {
+      await expect(startHttpTransport()).rejects.toThrow('process.exit:1');
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(logs.text()).toContain('MCP_ALLOW_INSECURE_DEV is set while AUTH_MODE=gateway or NODE_ENV=production');
+    } finally {
+      logs.restore();
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
     }
   });
 

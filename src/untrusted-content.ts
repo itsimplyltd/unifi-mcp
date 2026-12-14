@@ -22,7 +22,8 @@
 export const DATA_TAG = 'unifi-data';
 const OPEN_TAG = `<${DATA_TAG}>`;
 const CLOSE_TAG = `</${DATA_TAG}>`;
-const CLOSE_TAG_PATTERN = new RegExp(`</${DATA_TAG}>`, 'gi');
+// Case-insensitive and whitespace-tolerant: `</UNIFI-DATA>`, `</Unifi-Data >` and `< / unifi-data>` all match.
+const CLOSE_TAG_PATTERN = new RegExp(`<\\s*/\\s*${DATA_TAG}[^>]*>`, 'gi');
 
 /** Tools whose results are deliberately not wrapped. Empty: every tool returns UniFi-authored text. */
 export const UNWRAPPED_TOOLS: ReadonlySet<string> = new Set<string>();

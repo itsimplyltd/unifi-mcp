@@ -1,5 +1,6 @@
 import { Server, type McpRequestContext, type McpServerFactory } from '@modelcontextprotocol/server';
 import { ALL_TOOLS, dispatchToolCall } from './tools/index.js';
+import { wrapToolResult } from './untrusted-content.js';
 import { logger } from './utils/logger.js';
 import type { UniFiCredentials } from './types.js';
 
@@ -36,10 +37,10 @@ export function createServer(creds: UniFiCredentials | null): Server {
       return await dispatchToolCall(name, (args || {}) as Record<string, unknown>, creds);
     } catch (error) {
       logger.error('Tool call failed', { tool: name, error: (error as Error).message });
-      return {
+      return wrapToolResult(name, {
         content: [{ type: 'text' as const, text: `Error: ${(error as Error).message}` }],
         isError: true,
-      };
+      });
     }
   });
 

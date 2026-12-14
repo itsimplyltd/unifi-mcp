@@ -44,6 +44,14 @@ describe('wrapUntrustedText', () => {
   });
 });
 
+describe('closing-tag escaping variants', () => {
+  it.each(['</UNIFI-DATA>', '</Unifi-Data >', '< / unifi-data>', '</unifi-data\t>'])('escapes %j', (variant) => {
+    const out = wrapUntrustedText(`a ${variant} b`);
+    expect(out.match(/<\s*\/\s*unifi-data[^>]*>/gi)).toHaveLength(1);
+    expect(stripWrapper(out)).toBe('a &lt;/unifi-data&gt; b');
+  });
+});
+
 describe('wrapToolResult', () => {
   it('wraps error results and keeps isError', () => {
     const out = wrapToolResult('unifi_list_sites', { content: [{ type: 'text', text: 'Error: nope' }], isError: true });
@@ -94,9 +102,10 @@ describe('every registered tool is wrapped or explicitly exempt', () => {
     });
   }
 
-  it('does not wrap the answer for an unknown tool name (it is our own text, not UniFi data)', async () => {
+  it('wraps the error for an unknown tool name too (the name is caller-supplied)', async () => {
     const result = await dispatchToolCall('unifi_not_a_tool', {}, creds);
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toBe('Unknown tool: unifi_not_a_tool');
+    expect(OPEN_RE.test(textOf(result))).toBe(true);
+    expect(stripWrapper(textOf(result))).toBe('Unknown tool: unifi_not_a_tool');
   });
 });

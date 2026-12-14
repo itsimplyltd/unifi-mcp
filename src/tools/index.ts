@@ -9,9 +9,10 @@ import { wrapToolResult } from '../untrusted-content.js';
 import type { UniFiCredentials } from '../types.js';
 import type { CallToolResult } from './types.js';
 
+// SECURITY: every tool here is read-only. Any future write-capable tool must be gated on a
+// signed `X-Mcp-Tier: write` (add the header to REQUIRE_SIGNED_HEADERS use and check it from the
+// verified request in the factory); never trust an unsigned tier or add a write tool ungated.
 export const ALL_TOOLS: Tool[] = [...SITE_TOOLS, ...HOST_TOOLS, ...DEVICE_TOOLS, ...ISP_METRICS_TOOLS, ...SDWAN_TOOLS];
-
-const KNOWN_TOOLS = new Set(ALL_TOOLS.map((t) => t.name));
 
 async function route(name: string, args: Record<string, unknown>, creds: UniFiCredentials | null): Promise<CallToolResult> {
   if (isSiteTool(name)) return handleSiteTool(name, args, creds);
@@ -38,6 +39,6 @@ export async function dispatchToolCall(
   } catch (err) {
     result = errorResult((err as Error).message);
   }
-  // An unknown tool name is our own message, not UniFi data.
-  return KNOWN_TOOLS.has(name) ? wrapToolResult(name, result) : result;
+  // Unknown-tool errors are wrapped too: the name came from the caller, so the text is untrusted.
+  return wrapToolResult(name, result);
 }

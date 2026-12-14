@@ -139,7 +139,17 @@ function resolveBindHost(s2sSecret: string, env: NodeJS.ProcessEnv = process.env
   return LOOPBACK_HOST;
 }
 
+const INSECURE_DEV_REFUSED_ERROR =
+  'Refusing to start HTTP transport: MCP_ALLOW_INSECURE_DEV is set while AUTH_MODE=gateway or NODE_ENV=production. ' +
+  'It disables S2S verification and is for local development only. Unset it and set CONDUIT_S2S_SECRET.';
+
 export async function startHttpTransport(): Promise<Server> {
+  if (
+    (process.env.MCP_ALLOW_INSECURE_DEV ?? '').trim() !== '' &&
+    (process.env.AUTH_MODE === 'gateway' || process.env.NODE_ENV === 'production')
+  ) {
+    refuseStart(INSECURE_DEV_REFUSED_ERROR);
+  }
   const s2sSecret = resolveS2sSecret();
   const port = parseInt(process.env.MCP_HTTP_PORT || '8080', 10);
   const host = resolveBindHost(s2sSecret);
