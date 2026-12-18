@@ -5,7 +5,7 @@
  */
 import { createMcpHandler, type McpRequestContext } from '@modelcontextprotocol/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_KEY_HEADER, gatewayCredentials, requestFactory } from '../server.js';
+import { API_KEY_HEADER, NETWORK_API_KEY_HEADER, gatewayCredentials, requestFactory } from '../server.js';
 import { jsonResponse } from './test-helpers.js';
 
 const ENV_KEY = 'env-key-must-never-be-used';
@@ -28,6 +28,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env.UNIFI_API_KEY;
+  delete process.env.UNIFI_NETWORK_API_KEY;
   vi.unstubAllGlobals();
 });
 
@@ -106,6 +107,107 @@ describe('env-mode factory (stdio and local HTTP)', () => {
       expect(res.status).toBe(200);
       await res.text();
       expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toMatchObject({ 'X-API-Key': ENV_KEY });
+    } finally {
+      await handler.close();
+    }
+  });
+});
+
+const networkCallBody = (id: number) =>
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name: 'unifi_network_list_sites', arguments: { consoleId: '70A7410000000000000000000000:1234567890' } },
+  });
+
+describe('Network API key (separate credential)', () => {
+  it('gateway: reads X-UniFi-Network-Api-Key, trimmed, alongside the required key', () => {
+    expect(NETWORK_API_KEY_HEADER).toBe('x-unifi-network-api-key');
+    expect(gatewayCredentials(ctxWith({ [API_KEY_HEADER]: 'sm-a', [NETWORK_API_KEY_HEADER]: '  net-a ' }))).toEqual({
+      apiKey: 'sm-a',
+      networkApiKey: 'net-a',
+    });
+  });
+
+  it('gateway: the network key is optional, and absent or blank yields no networkApiKey', () => {
+    for (const extra of [{} as Record<string, string>, { [NETWORK_API_KEY_HEADER]: '   ' }]) {
+      const c = gatewayCredentials(ctxWith({ [API_KEY_HEADER]: 'sm-a', ...extra }));
+      expect(c.networkApiKey).toBeUndefined();
+    }
+  });
+
+  it('gateway: the network key alone does not satisfy the required Site Manager key', () => {
+    expect(() => requestFactory('gateway')(ctxWith({ [NETWORK_API_KEY_HEADER]: 'net-a' }))).toThrow(new RegExp(API_KEY_HEADER));
+  });
+
+  it('gateway through the real handler: network tool uses the header key, never the Site Manager or env key', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ offset: 0, limit: 25, count: 0, totalCount: 0, data: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.UNIFI_NETWORK_API_KEY = 'env-network-key-must-never-be-used';
+    const handler = createMcpHandler(requestFactory('gateway'), { legacy: 'stateless' });
+    try {
+      const res = await handler.fetch(mcpPost({ [API_KEY_HEADER]: 'sm-a', [NETWORK_API_KEY_HEADER]: 'net-a' }, networkCallBody(1)));
+      expect(res.status).toBe(200);
+      await res.text();
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toContain('/proxy/network/integration/v1/sites');
+      expect((init.headers as Record<string, string>)['X-API-Key']).toBe('net-a');
+    } finally {
+      await handler.close();
+    }
+  });
+
+  it('gateway through the real handler: without the network header the tool errors, no fetch, and Site Manager tools still work', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: [{ siteId: 's1' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.UNIFI_NETWORK_API_KEY = 'env-network-key-must-never-be-used';
+    const handler = createMcpHandler(requestFactory('gateway'), { legacy: 'stateless' });
+    try {
+      const res = await handler.fetch(mcpPost({ [API_KEY_HEADER]: 'sm-a' }, networkCallBody(1)));
+      const text = await res.text();
+      expect(text).toContain('UniFi Network tools are not configured');
+      expect(text).toContain('isError');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const ok = await handler.fetch(mcpPost({ [API_KEY_HEADER]: 'sm-a' }, callBody(2)));
+      const okText = await ok.text();
+      expect(okText).toContain('s1');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(((fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>)['X-API-Key']).toBe('sm-a');
+    } finally {
+      await handler.close();
+    }
+  });
+
+  it('env: UNIFI_NETWORK_API_KEY alone makes the network tools work while Site Manager tools report no credentials', async () => {
+    delete process.env.UNIFI_API_KEY;
+    process.env.UNIFI_NETWORK_API_KEY = 'env-net';
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ offset: 0, limit: 25, count: 0, totalCount: 0, data: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const handler = createMcpHandler(requestFactory('env'), { legacy: 'stateless' });
+    try {
+      const net = await handler.fetch(mcpPost({}, networkCallBody(1)));
+      expect(net.status).toBe(200);
+      await net.text();
+      expect(((fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>)['X-API-Key']).toBe('env-net');
+
+      const sm = await handler.fetch(mcpPost({}, callBody(2)));
+      expect(await sm.text()).toContain('No UniFi credentials configured');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await handler.close();
+    }
+  });
+
+  it('env: with only UNIFI_API_KEY set the network tools report not configured and never borrow it', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const handler = createMcpHandler(requestFactory('env'), { legacy: 'stateless' });
+    try {
+      const res = await handler.fetch(mcpPost({}, networkCallBody(1)));
+      expect(await res.text()).toContain('UniFi Network tools are not configured');
+      expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       await handler.close();
     }

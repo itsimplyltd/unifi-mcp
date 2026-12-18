@@ -55,10 +55,11 @@ const S2S_FLOOR = 3;
 
 // Every header this backend trusts for credentials or caller identity. If one
 // is present on a request it must be covered by the signature. The gateway sets
-// x-unifi-api-key; the x-mcp-* identity headers are not read here, but listing
+// x-unifi-api-key (and optionally x-unifi-network-api-key); the x-mcp-* identity headers are not read here, but listing
 // them means an unsigned copy is refused instead of silently passed along.
 export const REQUIRE_SIGNED_HEADERS = [
   'x-unifi-api-key',
+  'x-unifi-network-api-key',
   'x-mcp-user-upn',
   'x-mcp-user-extension',
   'x-mcp-tier',

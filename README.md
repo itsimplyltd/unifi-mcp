@@ -1,6 +1,6 @@
 # UniFi MCP Server
 
-MCP server for [Ubiquiti UniFi](https://www.ui.com/)'s **Cloud Site Manager API** - sites, hosts, devices, WAN/ISP health metrics, and SD-WAN configuration/status, for AI assistants and the WYRE Conduit gateway.
+MCP server for [Ubiquiti UniFi](https://www.ui.com/)'s **Cloud Site Manager API** - sites, hosts, devices, WAN/ISP health metrics, and SD-WAN configuration/status, for AI assistants and the WYRE Conduit gateway. A small set of read-only tools for the **UniFi Network Integration API** (firewall, networks, Wi-Fi, devices, ACLs) is also available, reached through the Site Manager cloud connector with a separate API key - see [Network Integration API tools](#network-integration-api-tools).
 
 ## Scope: Cloud Site Manager API only (deliberate)
 
@@ -11,7 +11,7 @@ UniFi exposes two distinct API surfaces:
 
 **This connector targets the Cloud Site Manager API only**, per an explicit upstream scope decision - the local per-controller API is deferred, not implemented as a fallback.
 
-**Consequence for tool coverage:** the Cloud Site Manager API does **not** expose several things a "typical" network-management connector would have - there is no client-listing/client-detail endpoint (only aggregate client *counts* inside a site's `statistics`), no VLAN/network/DHCP-config endpoint, no WLAN/SSID endpoint, and no firewall-rule endpoint as first-class operations. Those all live on the local per-controller API. This connector implements 9 of the 10 paths the Cloud Site Manager API's own published OpenAPI spec defines as dedicated, purpose-built read operations - see Tools below. The 10th path is the connector-proxy endpoint, covered in its own subsection below - it is excluded by design, not missed.
+**Consequence for tool coverage:** the Cloud Site Manager API does **not** expose several things a "typical" network-management connector would have - there is no client-listing/client-detail endpoint (only aggregate client *counts* inside a site's `statistics`), no VLAN/network/DHCP-config endpoint, no WLAN/SSID endpoint, and no firewall-rule endpoint as first-class operations. Those all live on the local per-controller API. This connector implements 9 of the 10 paths the Cloud Site Manager API's own published OpenAPI spec defines as dedicated, purpose-built read operations - see Tools below. The 10th path is the connector-proxy endpoint, covered in its own subsection below - it is **never used as a general passthrough**; it is called only for seven fixed, read-only Network Integration `GET` paths (see [Network Integration API tools](#network-integration-api-tools)), which is how the Network surface (networks/VLANs, Wi-Fi broadcasts, firewall, ACLs, devices) is reached without the local API.
 
 ## Authentication
 
@@ -19,16 +19,16 @@ UniFi Site Manager authenticates with a single **static `X-API-Key` header** tie
 
 Two separate claims here, at deliberately different confidence levels - don't collapse them into one "read-only" statement:
 
-- **Structurally verified (checked directly, stated with full confidence):** this connector's own code makes zero mutating calls. Every function in `client.ts` calls one of the 9 dedicated read operations below; no `POST`/`PUT`/`PATCH`/`DELETE` call exists anywhere in `src/`, and the connector-proxy path (below) is never referenced under any name.
+- **Structurally verified (checked directly, stated with full confidence):** this connector's own code makes zero mutating calls. Every function in `client.ts` calls one of the 9 dedicated read operations below; the only `POST` is the read-only ISP-metrics query, no `PUT`/`PATCH`/`DELETE` call exists anywhere in `src/`, and the connector-proxy path (below) is called only by one `GET`-only helper (`networkGet` in `client.ts`) for the seven fixed Network paths.
 - **Vendor-documented, not independently verified (hedged deliberately):** Ubiquiti's own Getting Started documentation describes Site Manager API keys generally as read-only ("currently read-only... cannot be used to make modifications to your UniFi infrastructure"). Whether that's actually enforced *server-side* against the connector-proxy path specifically - i.e. whether UI.com's backend rejects a write verb sent through `/v1/connector/consoles/{id}/*path`, versus the restriction being a documented policy rather than a hard technical block - has not been tested by WYRE. Nobody on this review sent a write verb against a live key to find out, correctly: that would be a destructive test against real customer infrastructure, not something to run without consent. **Do not read this connector, or this README, as having established that the underlying API key cannot perform writes** - only that this connector's own code never attempts one.
 
 In gateway mode the key arrives per-request via the `X-UniFi-Api-Key` header; in local/stdio mode it's read once from `UNIFI_API_KEY`. HTTP mode also requires a signed `X-Gateway-S2S` (v3) header — see Configuration.
 
-### The connector-proxy endpoint (excluded by design)
+### The connector-proxy endpoint (fixed read-only GET paths only)
 
 The live spec (`https://developer.ui.com/site-manager/v1.0.0/openapi.json` - fetched directly with a plain `curl`/HTTP GET; this specific raw-JSON endpoint returns cleanly even though the *interactive docs pages* at `developer.ui.com` are a JS SPA that doesn't render via plain fetch) defines a 10th path beyond the 9 this connector implements: `/v1/connector/consoles/{id}/*path`, with all five HTTP methods - `GET`/`POST`/`PUT`/`PATCH`/`DELETE` (operationIds `ConnectorGet`/`ConnectorPost`/`ConnectorPut`/`ConnectorPatch`/`ConnectorDelete`). It is a generic reverse-proxy: `api.ui.com` forwards the request verbatim to the target console's local API at `http://127.0.0.1/proxy/[path]`, reaching the console's full local Network/Protect/InnerSpace surface - the same local per-controller API this connector's Scope section defers, just reached through the cloud endpoint instead of the console directly. The spec documents it as genuinely mutating - its own example for `DELETE` removes hotspot vouchers - and available to a **standard (non-organization) API key**, scoped to consoles that key's owner controls; it is not gated behind an org-tier key. (WYRE has not sent a live write call against this path - see the hedge in Authentication above.)
 
-This connector deliberately excludes the connector-proxy endpoint entirely, for the same reason the local per-controller API is out of scope: implementing it would mean re-exposing the whole local surface (clients, VLANs, WLANs, firewall rules, and genuine mutations) through one wildcard passthrough tool, defeating the purpose of scoping this connector to purpose-built cloud reads. No tool in this connector calls it, under any name.
+This connector does **not** expose the endpoint as a wildcard passthrough: that would re-expose the whole local surface (clients, and genuine mutations) through one tool. Instead it calls the proxy for exactly seven fixed `GET` paths under `/proxy/network/integration/v1/` (the Network tools below), through a helper that hard-codes the `GET` method, takes no body, and validates the console and site ids so they cannot alter the path. No `POST`/`PUT`/`PATCH`/`DELETE` is ever sent to it and the caller cannot supply a path. Those tools use a separate API key (below), so granting the Site Manager key never grants the Network tools or the reverse.
 
 ## Configuration
 
@@ -37,6 +37,7 @@ Copy [`.env.example`](.env.example) and set the variables below.
 | Env var | Required | Description |
 |---|---|---|
 | `UNIFI_API_KEY` | For stdio and `AUTH_MODE=env` | UniFi Cloud Site Manager API key (`X-API-Key`). |
+| `UNIFI_NETWORK_API_KEY` | No | Key for the Network Integration API tools (needs the "UniFi Applications" Network permission). Without it the `unifi_network_*` tools return a not-configured error and nothing else changes. May be set without `UNIFI_API_KEY`; never used for the Site Manager tools. In gateway mode it is ignored: the key arrives in `X-UniFi-Network-Api-Key`. |
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http`. |
 | `AUTH_MODE` | No | `gateway` (Docker image and Compose) or `env`. Gateway mode requires `X-UniFi-Api-Key` on each `/mcp` request and never falls back to `UNIFI_API_KEY`. `env` uses that variable only after S2S auth succeeds. Unset means `env` (stdio and single-tenant HTTP). |
 | `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret, at least 32 characters. The HTTP server logs an error and exits non-zero when this is empty, shorter than 32 characters, or a known placeholder (`changeme`, `secret`, `replace-me`, `your-s2s-secret`, and the other example values). Generate one with `openssl rand -hex 32`. Compose will not start without it. The value is never logged. |
@@ -53,7 +54,7 @@ With `MCP_TRANSPORT=http`, every `/mcp` request must carry an `X-Gateway-S2S` he
 
 This backend has never accepted the older v1 header, so the minimum version is fixed at 3 in code; `ITSL_S2S_MIN_VERSION` cannot lower it. At boot the server logs the effective minimum and that the v3 header rule is enforced. A failed check is HTTP 401 with a generic body; the reason is logged server-side only. Because the signature covers the body, it cannot be reproduced with a one-line `curl`; `scripts/smoke-dual-era.mjs` contains a small signer you can reuse.
 
-In `AUTH_MODE=gateway`, `/mcp` also requires `X-UniFi-Api-Key`. That header is the only credential source for that request: it is read from the request inside the per-request server factory, which throws (and so serves nothing) if the request context or the header is missing. `UNIFI_API_KEY` in the environment is never consulted. `AUTH_MODE=env` still requires the signed `X-Gateway-S2S` header, then uses `UNIFI_API_KEY` from the environment.
+In `AUTH_MODE=gateway`, `/mcp` also requires `X-UniFi-Api-Key`. That header is the only credential source for that request: it is read from the request inside the per-request server factory, which throws (and so serves nothing) if the request context or the header is missing. `UNIFI_API_KEY` in the environment is never consulted. `X-UniFi-Network-Api-Key` is an optional second header carrying the Network key; if present it must be signed like the other credential headers (an unsigned copy is refused), and `UNIFI_NETWORK_API_KEY` in the environment is likewise never consulted. `AUTH_MODE=env` still requires the signed `X-Gateway-S2S` header, then uses `UNIFI_API_KEY` from the environment.
 
 ### Protocol versions
 
@@ -65,7 +66,7 @@ Names, notes and hostnames in UniFi responses are typed by whoever administers t
 
 ## Tools
 
-9 read-only tools, one per dedicated read operation in the Cloud Site Manager API's published spec (10 paths total on the live spec; the 10th, a generic mutating connector-proxy endpoint, is excluded by design - see Authentication above).
+16 read-only tools: 9 for the dedicated read operations in the Cloud Site Manager API's published spec (10 paths total on the live spec; the 10th, a generic mutating connector-proxy endpoint, is never exposed as a passthrough - see Authentication above) and 7 fixed-path Network Integration reads (see [Network Integration API tools](#network-integration-api-tools)).
 
 ### Sites
 - `unifi_list_sites` - list every site visible to this API key's account, with metadata (name, timezone, gateway MAC) and aggregate statistics (device/client counts, network performance).
@@ -88,9 +89,29 @@ Names, notes and hostnames in UniFi responses are typed by whoever administers t
 
 `unifi_list_sites`, `unifi_list_hosts`, `unifi_get_host`, `unifi_get_isp_metrics`, `unifi_query_isp_metrics`, and `unifi_list_sdwan_configs` are plain-read tier: sites/hosts are the navigational directory most other tools need site/host IDs from, and WAN metrics are aggregate performance data, not PII or topology.
 
+## Network Integration API tools
+
+Seven read-only tools for the **UniFi Network Integration API** of a console, reached through the Site Manager cloud connector: `GET https://api.ui.com/v1/connector/consoles/{consoleId}/proxy/network/integration/v1/<path>`. All are `GET`, take a required `consoleId` (the host id from `unifi_list_hosts`), take a required `siteId` (except `unifi_network_list_sites`; it is the Network application's own site id from `unifi_network_list_sites`, **not** the Site Manager `siteId` from `unifi_list_sites`), and accept optional `offset` (integer >= 0) and `limit` (integer 1-200). Responses are paged (`offset`, `limit`, `count`, `totalCount`, `data`) and returned as-is after secret stripping.
+
+| Tool | Path after `/integration` |
+|---|---|
+| `unifi_network_list_sites` | `/v1/sites` |
+| `unifi_network_list_firewall_policies` | `/v1/sites/{siteId}/firewall/policies` |
+| `unifi_network_list_firewall_zones` | `/v1/sites/{siteId}/firewall/zones` |
+| `unifi_network_list_networks` | `/v1/sites/{siteId}/networks` |
+| `unifi_network_list_wifi_broadcasts` | `/v1/sites/{siteId}/wifi/broadcasts` |
+| `unifi_network_list_devices` | `/v1/sites/{siteId}/devices` |
+| `unifi_network_list_acl_rules` | `/v1/sites/{siteId}/acl-rules` |
+
+**Separate key.** These endpoints need a different API key from the Site Manager one: a key with the **UniFi Applications** Network permission. The Site Manager key gets HTTP 403 there, and the Network key is never sent to the Site Manager endpoints. Configure it with `UNIFI_NETWORK_API_KEY` (stdio and `AUTH_MODE=env`) or, in gateway mode, the optional signed `X-UniFi-Network-Api-Key` header. The two keys never stand in for each other. If the Network key is absent the tools stay listed but return a "not configured" error without making a request; the Site Manager tools are unaffected.
+
+**Read-only, GET only.** The helper sends `GET` with no body, to the seven fixed paths above only. `consoleId` must match `^[A-Za-z0-9:_-]{1,128}$` and `siteId` `^[A-Za-z0-9_-]{1,64}$`; anything else (`..`, `/`, `%2F`, `?`, `#`, spaces, empty) is rejected before any request. Non-integer or out-of-range `offset`/`limit` is rejected the same way. Errors: 401 (key rejected), 403 (the key lacks the UniFi Applications permission for that console or site), 429 (rate-limited) and other non-2xx each return a short message that contains neither the key nor the response body.
+
+**Secrets are stripped.** In `unifi_network_list_wifi_broadcasts`, every key in each item's `securityConfiguration` whose name contains `pass`, `psk`, `secret`, `key`, `password` or `sae` (case-insensitive, at any depth) is removed, so Wi-Fi passphrases, SAE passwords, pre-shared keys and RADIUS shared secrets never reach the assistant; fields such as `type` and `pmfMode` are kept. As defence in depth, the response of every Network tool also has any key matching `passphrase`, `password`, `psk`, `presharedkey`, `secret` or `privatekey` removed. The logic is in [`src/redact.ts`](src/redact.ts). `unifi_network_list_devices` returns MAC and IP addresses and is PII-bearing; results are wrapped as untrusted data like every other tool.
+
 ## Sensitivity
 
-This connector's own 9 tools surface two categories of sensitive data even though every one of them is read-only: **PII** (device MAC addresses, IP addresses, user-defined hostnames on every device returned by `unifi_list_devices`) and **network topology** (SD-WAN hub/spoke routes and subnets in `unifi_get_sdwan_config`/`unifi_get_sdwan_config_status`). Those three tools default to `isAdmin: true` in the Conduit wiring; everything else is plain read. This is separate from, and does not account for, the connector-proxy endpoint described under Authentication - that endpoint isn't implemented here at all, so it isn't part of this connector's tier model.
+This connector's own 9 Site Manager tools surface two categories of sensitive data even though every one of them is read-only: **PII** (device MAC addresses, IP addresses, user-defined hostnames on every device returned by `unifi_list_devices`) and **network topology** (SD-WAN hub/spoke routes and subnets in `unifi_get_sdwan_config`/`unifi_get_sdwan_config_status`). Those three tools default to `isAdmin: true` in the Conduit wiring; everything else is plain read. The seven Network tools are not tiered by this connector; they expose network topology and device identifiers (firewall policy, VLANs, device MAC/IP), so a gateway should treat them as admin-gated and grant the Network key to as few people as possible.
 
 ## Development
 

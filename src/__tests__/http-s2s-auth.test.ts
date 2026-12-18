@@ -28,6 +28,7 @@ const ENV_KEYS = [
   'MCP_HTTP_HOST',
   'AUTH_MODE',
   'UNIFI_API_KEY',
+  'UNIFI_NETWORK_API_KEY',
   'LOG_LEVEL',
   'MCP_TRANSPORT',
   'ITSL_S2S_MIN_VERSION',
@@ -584,6 +585,44 @@ describe('HTTP /mcp authentication', () => {
     expect((await send(good)).status).toBe(200);
     expect((await send(good)).status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an unsigned X-UniFi-Network-Api-Key and accepts a signed one, which is then used for network tools', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ offset: 0, limit: 25, count: 0, totalCount: 0, data: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const server = await listen();
+    const networkCall = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'unifi_network_list_sites', arguments: { consoleId: 'console-1' } },
+    });
+    const send = (headers: Record<string, string>) =>
+      sendHttp({ port: server.port, method: 'POST', path: '/mcp', headers, body: networkCall });
+
+    // Valid signature over the Site Manager key only; the network key header rides along unsigned.
+    const unsigned = {
+      ...gatewayPostHeaders(S2S_SECRET, networkCall, { apiKey: HEADER_API_KEY }),
+      'x-unifi-network-api-key': 'network-key-unsigned',
+    };
+    expect((await send(unsigned)).status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const signed = gatewayPostHeaders(S2S_SECRET, networkCall, {
+      apiKey: HEADER_API_KEY,
+      extra: { 'x-unifi-network-api-key': 'network-key-signed' },
+    });
+    const response = await send(signed);
+    expect(response.status).toBe(200);
+    expect(response.body).not.toContain('network-key-signed');
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/v1/connector/consoles/console-1/proxy/network/integration/v1/sites');
+    expect((init.headers as Record<string, string>)['X-API-Key']).toBe('network-key-signed');
   });
 
   it('refuses a request carrying an unsigned x-* header even when the signature is valid', async () => {

@@ -12,7 +12,7 @@ export function errorResult(message: string): CallToolResult {
 
 /** Returns an error CallToolResult if credentials are missing, else null. */
 export function requireCredentials(creds: UniFiCredentials | null): CallToolResult | null {
-  if (!creds) {
+  if (!creds || !creds.apiKey) {
     return errorResult('No UniFi credentials configured. Set UNIFI_API_KEY.');
   }
   return null;

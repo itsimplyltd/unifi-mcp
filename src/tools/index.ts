@@ -4,6 +4,7 @@ import { HOST_TOOLS, handleHostTool, isHostTool } from './hosts.js';
 import { DEVICE_TOOLS, handleDeviceTool, isDeviceTool } from './devices.js';
 import { ISP_METRICS_TOOLS, handleIspMetricsTool, isIspMetricsTool } from './isp-metrics.js';
 import { SDWAN_TOOLS, handleSdWanTool, isSdWanTool } from './sdwan.js';
+import { NETWORK_TOOLS, handleNetworkTool, isNetworkTool } from './network.js';
 import { errorResult } from './shared.js';
 import { wrapToolResult } from '../untrusted-content.js';
 import type { UniFiCredentials } from '../types.js';
@@ -12,7 +13,7 @@ import type { CallToolResult } from './types.js';
 // SECURITY: every tool here is read-only. Any future write-capable tool must be gated on a
 // signed `X-Mcp-Tier: write` (add the header to REQUIRE_SIGNED_HEADERS use and check it from the
 // verified request in the factory); never trust an unsigned tier or add a write tool ungated.
-export const ALL_TOOLS: Tool[] = [...SITE_TOOLS, ...HOST_TOOLS, ...DEVICE_TOOLS, ...ISP_METRICS_TOOLS, ...SDWAN_TOOLS];
+export const ALL_TOOLS: Tool[] = [...SITE_TOOLS, ...HOST_TOOLS, ...DEVICE_TOOLS, ...ISP_METRICS_TOOLS, ...SDWAN_TOOLS, ...NETWORK_TOOLS];
 
 async function route(name: string, args: Record<string, unknown>, creds: UniFiCredentials | null): Promise<CallToolResult> {
   if (isSiteTool(name)) return handleSiteTool(name, args, creds);
@@ -20,6 +21,7 @@ async function route(name: string, args: Record<string, unknown>, creds: UniFiCr
   if (isDeviceTool(name)) return handleDeviceTool(name, args, creds);
   if (isIspMetricsTool(name)) return handleIspMetricsTool(name, args, creds);
   if (isSdWanTool(name)) return handleSdWanTool(name, args, creds);
+  if (isNetworkTool(name)) return handleNetworkTool(name, args, creds);
   return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
 }
 
