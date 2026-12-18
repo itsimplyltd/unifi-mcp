@@ -1,3 +1,2 @@
 # Fake secret strings in the Wi-Fi redaction test (itsimplyltd/MCP-Gateway#173), not real keys.
 2e0af2e9407ea38b7fcd8d85ca9f474db7771dcb:src/__tests__/redact.test.ts:generic-api-key:8
-src/__tests__/redact.test.ts:generic-api-key:8
