@@ -18,8 +18,24 @@
  * than a hard technical block, has not been tested by WYRE.
  */
 export interface UniFiCredentials {
+  /**
+   * Site Manager API key. Empty string means "not configured" (env mode with
+   * only UNIFI_NETWORK_API_KEY set); the Site Manager tools then refuse to run.
+   */
   apiKey: string;
+  /**
+   * Key for the UniFi Network Integration API (needs the "UniFi Applications"
+   * Network permission). Used by the unifi_network_* tools only. Never
+   * substituted for, or by, apiKey.
+   */
+  networkApiKey?: string;
 }
+
+/** Thrown when UniFi refuses the key's permissions (HTTP 403) - e.g. the Network key lacks the UniFi Applications permission. */
+export class UniFiForbiddenError extends Error {}
+
+/** Thrown before any request is made when a Network tool input fails validation. */
+export class UniFiInputError extends Error {}
 
 /** Thrown when UniFi rejects the API key (HTTP 401) - distinct from rate limiting so callers get an honest error. */
 export class UniFiAuthError extends Error {}

@@ -7,6 +7,12 @@ import type { UniFiCredentials } from './types.js';
 /** Header the gateway uses to carry the caller's UniFi API key (gateway mode). */
 export const API_KEY_HEADER = 'x-unifi-api-key';
 
+/**
+ * Optional header carrying the key for the UniFi Network Integration API (the
+ * unifi_network_* tools). Separate from X-UniFi-Api-Key; never a fallback for it.
+ */
+export const NETWORK_API_KEY_HEADER = 'x-unifi-network-api-key';
+
 export const SERVER_NAME = 'unifi-mcp';
 export const SERVER_VERSION = '0.1.0';
 
@@ -14,7 +20,8 @@ export const SERVER_VERSION = '0.1.0';
  * Where credentials come from.
  *  - gateway: the API key arrives on every request in X-UniFi-Api-Key. Nothing
  *    else is ever consulted; UNIFI_API_KEY in the environment is ignored.
- *  - env: UNIFI_API_KEY from the process environment (stdio and local HTTP).
+ *  - env: UNIFI_API_KEY (Site Manager tools) and UNIFI_NETWORK_API_KEY (unifi_network_* tools)
+ *    from the process environment (stdio and local HTTP); either may be set alone.
  */
 export type AuthMode = 'gateway' | 'env';
 
@@ -61,16 +68,19 @@ export function gatewayCredentials(ctx: McpRequestContext): UniFiCredentials {
   if (!apiKey) {
     throw new Error(`Gateway mode requires the ${API_KEY_HEADER} header; refusing to build a server without it.`);
   }
-  return { apiKey };
+  const networkApiKey = headers.get(NETWORK_API_KEY_HEADER)?.trim();
+  return networkApiKey ? { apiKey, networkApiKey } : { apiKey };
 }
 
 function envCredentials(): UniFiCredentials | null {
-  const apiKey = process.env.UNIFI_API_KEY?.trim();
-  if (!apiKey) {
-    logger.warn('UNIFI_API_KEY is not set; tool calls will return a credentials error.');
+  const apiKey = process.env.UNIFI_API_KEY?.trim() ?? '';
+  const networkApiKey = process.env.UNIFI_NETWORK_API_KEY?.trim() ?? '';
+  if (!apiKey && !networkApiKey) {
+    logger.warn('Neither UNIFI_API_KEY nor UNIFI_NETWORK_API_KEY is set; tool calls will return a credentials error.');
     return null;
   }
-  return { apiKey };
+  // An empty apiKey means only the Network tools are configured; the Site Manager tools refuse to run.
+  return networkApiKey ? { apiKey, networkApiKey } : { apiKey };
 }
 
 /**

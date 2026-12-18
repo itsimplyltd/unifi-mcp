@@ -7,7 +7,7 @@ import { jsonResponse, stripWrapper, textOf } from './test-helpers.js';
 const OPEN_RE = /^<unifi-data[^>\n]*>\n/;
 const CLOSE_LINE = '\n</unifi-data>';
 
-const creds = { apiKey: 'fake-key-1' };
+const creds = { apiKey: 'fake-key-1', networkApiKey: 'fake-network-key-1' };
 
 /** Minimal valid arguments for each registered tool, so every tool can be dispatched. */
 const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
@@ -20,6 +20,13 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   unifi_list_sdwan_configs: {},
   unifi_get_sdwan_config: { id: 'cfg-1' },
   unifi_get_sdwan_config_status: { id: 'cfg-1' },
+  unifi_network_list_sites: { consoleId: 'console-1' },
+  unifi_network_list_firewall_policies: { consoleId: 'console-1', siteId: 'site-1' },
+  unifi_network_list_firewall_zones: { consoleId: 'console-1', siteId: 'site-1' },
+  unifi_network_list_networks: { consoleId: 'console-1', siteId: 'site-1' },
+  unifi_network_list_wifi_broadcasts: { consoleId: 'console-1', siteId: 'site-1' },
+  unifi_network_list_devices: { consoleId: 'console-1', siteId: 'site-1' },
+  unifi_network_list_acl_rules: { consoleId: 'console-1', siteId: 'site-1' },
 };
 
 afterEach(() => vi.unstubAllGlobals());
