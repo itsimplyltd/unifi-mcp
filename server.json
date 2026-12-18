@@ -25,6 +25,13 @@
           "format": "string"
         },
         {
+          "name": "UNIFI_NETWORK_API_KEY",
+          "description": "Optional key for the read-only unifi_network_* tools (UniFi Network Integration API via the Site Manager cloud connector). Needs the UniFi Applications Network permission; a separate key from UNIFI_API_KEY.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
           "name": "MCP_TRANSPORT",
           "description": "Transport mode for the server. Set to 'stdio' for local CLI use; the image defaults to 'http' for gateway hosting.",
           "isRequired": false,
